@@ -1,3 +1,40 @@
+🚀 **What's New in v2.0.33** 🚀
+
+## 🚀 Vector-X v2.0.33 (OTA & Bootloop-Safe Boot Guard, Companion Bypass, MediaTek/Binder Fixes & Repo Sync Edition)
+
+This release introduces a **stealth, zero-latency OTA & Bootloop-Safe Boot Guard** (`post-fs-data.sh` + `service.sh` + Zygisk root companion), hardens native `system_server` injection against ART/symbol mismatches, eliminates the boot-time `magiskpolicy --live` `SIGABRT` crash on Magisk 31.1 + Android 17, fixes the MediaTek `AsyncDrawableCache` coroutine crash and `lspd` Binder buffer overflow (`-28`), removes the obsolete `CorePatch-N-1.0-A17.apk` override now superseded by official `Core Patch N 1.1`, and fixes the `Update Modules Repository` UTF-8 surrogate crash.
+
+---
+
+### 🌟 What's New & Fixed:
+
+* **🛡️ Automatic OTA & Bootloop-Safe Boot Guard (Ghost Protocol Compliant):**
+  * **Pre-Zygote State Machine (`post-fs-data.sh`)**: Maintains root-only (`0700`) state under `/data/adb/lspd/.boot_guard/` (`verified_fingerprint`, `verified_sdk`, `boot_attempts`, `bypass_reason`) and enforces `chmod 711 /data/adb` early after Magisk `Install to Inactive Slot`. Handles Android Safe Mode (`android_safe_mode`), future unsupported SDK guard (`unsupported_sdk`), one-shot major SDK upgrade defer (`sdk_upgrade_first_boot` until `boot_completed` + Virtual A/B merge finishes), 1-strike fast-fail recovery on minor OTAs (`ota_bootloop`), and 2-strike normal bootloop protection (`bootloop_protection`) without touching `$MODDIR/disable`.
+  * **Zero-Latency Stealth Zygisk Companion Bypass (`module.cpp`)**: Added `REGISTER_ZYGISK_COMPANION` so `preServerSpecialize` and `preAppSpecialize` check `.boot_guard/bypass` in root daemon context (zero SELinux denials, zero `/dev` artifacts or properties) and abort cleanly in `<1 ms` with `DLCLOSE_MODULE_LIBRARY`.
+  * **25s Stability Watchdog & Recovery (`service.sh`, `customize.sh`, `action.sh`, `VectorDaemon.kt`)**: Only records a healthy build after `sys.boot_completed=1` AND 25 seconds of stable `system_server` PID. Flashing a Vector-X update (`customize.sh`) or running Magisk/KSU/APatch Action (`action.sh`) cleanly clears latched bootloop bypasses.
+
+* **🧩 Defensive Native Injection Guards (`module.cpp`, `ipc_bridge.cpp`, `context.cpp`):**
+  * **Safe Hook Ordering & Unload Guards**: Validates `PreloadedDex`, `LoadDex`, `SetupEntryClass`, and `ElfSymbolCache::GetArt()` before mutating ART/JNI hooks so `SetAllowUnload(true)` is never invoked after hooks are installed.
+  * **No Uncaught `std::out_of_range` / Null Deref**: Replaced unchecked `obfs_map.at(...)` lookups in both `SetupEntryClass` and `IPCBridge::HookBridge` with `.find(...)`, and null-guarded every `ElfSymbolCache::GetArt()` call.
+
+* **🔧 Android 17 / HyperOS 4 / MediaTek Runtime & Shell Fixes:**
+  * **Eliminated `magiskpolicy --live` `SIGABRT` Tombstone (`service.sh`, `action.sh`)**: Detects pre-init loaded SEPolicy rules (Magisk `/metadata/watchdog/magisk/sepolicy.rule`, preinit path, KernelSU/APatch) and only calls live `magiskpolicy`/`supolicy` as a fallback when rules are genuinely missing.
+  * **Fixed MediaTek `AsyncDrawableCache` Daemon Coroutine Crash (`NotificationManager.kt`)**: Inflates `ic_notification.xml` directly via `Drawable.createFromXml(...)` (bypassing `ResourcesImpl.cacheDrawable` / MediaTek NPE when `ActivityThread.currentPackageName()` is `null`), caches the `Icon` once, adds safe system fallback icon, and wraps notification dispatch in `runCatching`.
+  * **Fixed `lspd` Binder Buffer Full (`BR_FAILED_REPLY error: -28`) (`SystemExtensions.kt`)**: Replaced unbounded 8-core `parallelStream()` multi-component `IPackageManager.getPackageInfo` calls in `getInstalledPackagesFromAllUsers` with sequential short-circuit `hasAnyProcess()` probing (1 component flag at a time).
+  * **POSIX Shell Hardening (`daemon`, `action.sh`)**: Fixed the missing space in `&& [` inside `zygisk/module/daemon` (line 46) and switched `action.sh` output to portable `printf`.
+
+* **📦 Repository Sync & Core Patch N 1.1+ Cleanup:**
+  * **Fixed `Update Modules Repository` UTF-8 Surrogate Crash (`update_modules.py`)**: Recursively strips unpaired UTF-16 surrogates (`\uD800`–`\uDFFF`) before UTF-8 JSON export, adds exponential-backoff HTTP retries, polite worker concurrency, atomic writes, and a minimum-module sanity guard.
+  * **Removed Obsolete `CorePatch-N-1.0-A17.apk` Override**: Removed the temporary `1.0` asset injection and binary so official `Core Patch N 1.1+` (`2-1.1`) serves cleanly, while retaining `LEGACY_PACKAGE_SUCCESSORS` and updating `ModuleDatabase` safe first-activation defaults (keeping `use_previous_signatures = false` for HyperOS boot safety).
+
+---
+
+### 📦 Downloads:
+* **`Vector-v2.0.33-Release.zip`**: Standard production release build (Optimized & Minified).
+* **`Vector-v2.0.33-Debug.zip`**: Troubleshooting build with full debug symbols and verbose logging.
+
+---
+
 🚀 **What's New in v2.0.32** 🚀
 
 ## 🚀 Vector-X v2.0.32 (Daemon Stealth, Android 17 `XResources` & Manager/Zygisk Hardening Edition)

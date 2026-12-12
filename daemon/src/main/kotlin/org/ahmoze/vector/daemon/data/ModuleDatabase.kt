@@ -36,6 +36,7 @@ object ModuleDatabase {
     if (packageName == "org.lsposed.corepatch") {
       runCatching {
             if (PreferenceStore.getModulePrefs(packageName, 0, "conf").isEmpty()) {
+              // Keep use_previous_signatures = false (omitted) for Xiaomi/HyperOS boot safety.
               val defaults =
                   mapOf<String, Any?>(
                       "downgrade" to java.lang.Boolean.TRUE,
@@ -46,6 +47,9 @@ object ModuleDatabase {
                       "bypass_exact_sig_match" to java.lang.Boolean.TRUE,
                       "allow_hidden_apis_for_system_apps" to java.lang.Boolean.TRUE,
                       "bypass_shared_user" to java.lang.Boolean.TRUE,
+                      "disable_verification_agent" to java.lang.Boolean.TRUE,
+                      "disable_developer_verification" to java.lang.Boolean.TRUE,
+                      "disable_hyperos_adb_install_restrictions" to java.lang.Boolean.TRUE,
                       "bypass_block" to java.lang.Boolean.TRUE,
                   )
               PreferenceStore.updateModulePrefs(packageName, 0, "conf", defaults)

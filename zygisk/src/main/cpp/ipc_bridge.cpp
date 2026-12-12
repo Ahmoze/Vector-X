@@ -540,22 +540,26 @@ jboolean JNICALL IPCBridge::CallBooleanMethodV_Hook(JNIEnv *env, jobject obj, jm
     return GetInstance().call_boolean_method_v_backup_(env, obj, methodId, args);
 }
 
-void IPCBridge::HookBridge(JNIEnv *env) {
+bool IPCBridge::HookBridge(JNIEnv *env) {
     if (!initialized_) {
         LOGE("Cannot hook bridge: IPCBridge is not initialized.");
-        return;
+        return false;
     }
 
     // Get framework-specific Java classes and methods ---
     const auto &obfs_map = ConfigBridge::GetInstance()->obfuscation_map();
-    std::string bridge_service_class_name;
-    bridge_service_class_name = obfs_map.at("org.ahmoze.vector.service.") + "BridgeService";
+    auto it = obfs_map.find("org.ahmoze.vector.service.");
+    if (it == obfs_map.end()) {
+        LOGE("Cannot hook bridge: missing 'org.ahmoze.vector.service.' key in obfuscation map.");
+        return false;
+    }
+    std::string bridge_service_class_name = it->second + "BridgeService";
 
     auto bridge_class_ref =
         Context::GetInstance()->FindClassFromCurrentLoader(env, bridge_service_class_name);
     if (!bridge_class_ref) {
         LOGE("Failed to find BridgeService class '{}'", bridge_service_class_name.c_str());
-        return;
+        return false;
     }
     bridge_service_class_ = lsplant::JNI_NewGlobalRef(env, bridge_class_ref);
 
@@ -563,7 +567,10 @@ void IPCBridge::HookBridge(JNIEnv *env) {
         env, bridge_service_class_, "execTransact", "(Landroid/os/IBinder;IJJI)Z");
     if (!exec_transact_replace_method_id_) {
         LOGE("Failed to find static method BridgeService.execTransact!");
-        return;
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return false;
     }
 
     // --- Prepare the JNI hook ---
@@ -572,16 +579,24 @@ void IPCBridge::HookBridge(JNIEnv *env) {
         lsplant::JNI_GetMethodID(env, binder_class_, "execTransact", "(IJJI)Z");
     if (!exec_transact_backup_method_id_) {
         LOGE("Failed to find original method Binder.execTransact!");
-        return;
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return false;
     }
 
     // Use the native library's API to get the JNI table override function.
+    const auto *art = ElfSymbolCache::GetArt();
+    if (!art) {
+        LOGE("Failed to get libart.so from ElfSymbolCache for SetTableOverride!");
+        return false;
+    }
     auto set_table_override_func =
-        (void (*)(const JNINativeInterface *))ElfSymbolCache::GetArt()->getSymbAddress(
+        (void (*)(const JNINativeInterface *))art->getSymbAddress(
             "_ZN3art9JNIEnvExt16SetTableOverrideEPK18JNINativeInterface");
     if (!set_table_override_func) {
         LOGE("Failed to find ART symbol SetTableOverride!");
-        return;
+        return false;
     }
 
     // --- Step 3: Install the hook ---
@@ -600,6 +615,7 @@ void IPCBridge::HookBridge(JNIEnv *env) {
     BinderCaller::Initialize();
 
     LOGI("IPC Bridge JNI hook installed successfully.");
+    return true;
 }
 
 }  // namespace vector::native::module

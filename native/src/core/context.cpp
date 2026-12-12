@@ -2,6 +2,7 @@
 
 #include <android/api-level.h>
 #include "core/config_bridge.h"
+#include "elf/symbol_cache.h"
 #include "jni/jni_hooks.h"
 
 namespace vector::native {
@@ -34,13 +35,27 @@ Context::PreloadedDex::~PreloadedDex() {
     }
 }
 
-void Context::InitArtHooker(JNIEnv *env, const lsplant::InitInfo &initInfo) {
+bool Context::InitArtHooker(JNIEnv *env, const lsplant::InitInfo &initInfo) {
+    if (!ElfSymbolCache::GetArt()) {
+        LOGE("Failed to resolve libart.so in ElfSymbolCache; aborting LSPlant initialization.");
+        return false;
+    }
     if (!lsplant::Init(env, initInfo)) {
         LOGE("Failed to initialize LSPlant hooking framework.");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return false;
     }
+    return true;
 }
 
-void Context::InitHooks(JNIEnv *env) {
+bool Context::InitHooks(JNIEnv *env) {
+    if (!inject_class_loader_) {
+        LOGE("InitHooks: Injected class loader is null.");
+        return false;
+    }
+
     // -------------------------------------------------------------------------
     // DEX Privilege Elevation
     // -------------------------------------------------------------------------
@@ -53,7 +68,10 @@ void Context::InitHooks(JNIEnv *env) {
                                                    "Ldalvik/system/DexPathList;");
     if (!path_list) {
         LOGE("InitHooks: Failed to retrieve 'pathList' from the injected class loader.");
-        return;
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return false;
     }
 
     // Retrieve the 'dexElements' array, which contains the actual DEX files and resources.
@@ -61,7 +79,10 @@ void Context::InitHooks(JNIEnv *env) {
         env, path_list, "dexElements", "[Ldalvik/system/DexPathList$Element;"));
     if (!elements) {
         LOGE("InitHooks: Failed to retrieve 'dexElements' from DexPathList.");
-        return;
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return false;
     }
 
     // Iterate over every element in the DexPathList to process individual DEX files.
@@ -112,6 +133,13 @@ void Context::InitHooks(JNIEnv *env) {
     jni::RegisterResourcesHook(env);
     jni::RegisterHookBridge(env);
     jni::RegisterNativeApiBridge(env);
+    if (env->ExceptionCheck()) {
+        LOGE("InitHooks: Exception occurred during JNI bridge registration.");
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return false;
+    }
+    return true;
 }
 
 lsplant::ScopedLocalRef<jclass> Context::FindClassFromLoader(JNIEnv *env, jobject class_loader,

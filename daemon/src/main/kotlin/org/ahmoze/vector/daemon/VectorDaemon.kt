@@ -76,31 +76,39 @@ object VectorDaemon {
     Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND)
     @Suppress("DEPRECATION") Looper.prepareMainLooper()
 
-    // Bootloop Protection Logic
+    // Bootloop Protection Logic (coordinated with post-fs-data.sh .boot_guard state)
+    val bootGuardBypass = File(FileSystem.basePath.toFile(), ".boot_guard/bypass")
     val counterFile = File(FileSystem.basePath.toFile(), "bootloop_counter")
     var failCount = 0
     if (counterFile.exists()) {
       failCount = counterFile.readText().trim().toIntOrNull() ?: 0
     }
-    if (failCount >= 3) {
+    if (bootGuardBypass.exists() || failCount >= 3) {
       isRescueMode = true
-      Log.e(TAG, "BOOTLOOP DETECTED! Rescue Mode activated. Modules will not be loaded.")
+      Log.e(
+          TAG,
+          "BOOTLOOP / BOOT GUARD DETECTED (bypass=${bootGuardBypass.exists()}, failCount=$failCount)! Rescue Mode activated. Modules will not be loaded.")
       File(FileSystem.basePath.toFile(), "rescue_mode_active").writeText("1")
     } else {
       counterFile.writeText((failCount + 1).toString())
       File(FileSystem.basePath.toFile(), "rescue_mode_active").delete()
     }
 
-    // Monitor boot complete to reset counter and rescue mode
+    // Monitor boot complete + 25s stability before resetting bootloop counter and rescue mode
     scope.launch {
       while (SystemProperties.get("sys.boot_completed") != "1") {
         delay(2000)
       }
-      Log.i(TAG, "System boot completed successfully. Resetting bootloop counter.")
-      counterFile.delete()
-      File(FileSystem.basePath.toFile(), "rescue_mode_active").delete()
       if (ConfigCache.state.managerUid == -1 && !ConfigCache.suppressManagerAutoInstall) {
         ConfigCache.updateManager(false)
+      }
+      delay(25_000)
+      if (SystemProperties.get("sys.boot_completed") == "1") {
+        Log.i(TAG, "System boot stable for 25s. Resetting daemon bootloop counter.")
+        counterFile.delete()
+        if (!bootGuardBypass.exists()) {
+          File(FileSystem.basePath.toFile(), "rescue_mode_active").delete()
+        }
       }
     }
 

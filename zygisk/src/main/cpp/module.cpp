@@ -5,6 +5,8 @@
 #include <elf/elf_image.h>
 #include <elf/symbol_cache.h>
 #include <jni/jni_bridge.h>
+#include <cerrno>
+#include <cstdint>
 #include <sys/system_properties.h>
 #include <unistd.h>
 
@@ -103,9 +105,11 @@ protected:
      * It uses the obfuscation map to determine the real entry class name and
      * finds it in the ClassLoader we created in LoadDex.
      */
-    void SetupEntryClass(JNIEnv *env) override;
+    bool SetupEntryClass(JNIEnv *env) override;
 
 private:
+    bool IsBootGuardBypassed();
+
     /**
      * @brief Encapsulates the logic for telling Zygisk whether to unload our library.
      *
@@ -127,9 +131,15 @@ private:
             },
         .inline_unhooker = [](auto target) { return UnhookInline(target) == 0; },
         .art_symbol_resolver =
-            [](auto symbol) { return ElfSymbolCache::GetArt()->getSymbAddress(symbol); },
+            [](auto symbol) -> void * {
+                const auto *art = ElfSymbolCache::GetArt();
+                return art ? art->getSymbAddress(symbol) : nullptr;
+            },
         .art_symbol_prefix_resolver =
-            [](auto symbol) { return ElfSymbolCache::GetArt()->getSymbPrefixFirstAddress(symbol); },
+            [](auto symbol) -> void * {
+                const auto *art = ElfSymbolCache::GetArt();
+                return art ? art->getSymbPrefixFirstAddress(symbol) : nullptr;
+            },
         .generated_class_name = "Vector_",
         .generated_source_name = "Dobby",
     };
@@ -202,27 +212,56 @@ void VectorModule::LoadDex(JNIEnv *env, PreloadedDex &&dex) {
     LOGV("Framework ClassLoader created successfully.");
 }
 
-void VectorModule::SetupEntryClass(JNIEnv *env) {
+bool VectorModule::SetupEntryClass(JNIEnv *env) {
     if (!inject_class_loader_) {
         LOGE("Cannot setup entry class: ClassLoader is null.");
-        return;
+        return false;
     }
 
     // Use the obfuscation map from the config to get the real class name.
     const auto &obfs_map = ConfigBridge::GetInstance()->obfuscation_map();
-    std::string entry_class_name;
-    entry_class_name = obfs_map.at("org.ahmoze.vector.core.") + "Main";
+    auto it = obfs_map.find("org.ahmoze.vector.core.");
+    if (it == obfs_map.end()) {
+        LOGE("Cannot setup entry class: missing 'org.ahmoze.vector.core.' in obfuscation map.");
+        return false;
+    }
+    std::string entry_class_name = it->second + "Main";
 
     // We must find the class through our custom ClassLoader.
     auto entry_class = this->FindClassFromLoader(env, inject_class_loader_, entry_class_name);
     if (!entry_class) {
         LOGE("Failed to find entry class '{}' in the loaded DEX.", entry_class_name.c_str());
-        return;
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return false;
     }
 
     // Store a global reference to the entry class.
     entry_class_ = lsplant::JNI_NewGlobalRef(env, entry_class);
+    if (!entry_class_) {
+        LOGE("Failed to allocate global ref for entry class '{}'.", entry_class_name.c_str());
+        return false;
+    }
     LOGV("Framework entry class '{}' located.", entry_class_name.c_str());
+    return true;
+}
+
+bool VectorModule::IsBootGuardBypassed() {
+    if (!api_) return false;
+    int fd = api_->connectCompanion();
+    if (fd < 0) {
+        return false;
+    }
+
+    uint8_t bypass = 0;
+    ssize_t n;
+    do {
+        n = read(fd, &bypass, sizeof(bypass));
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+
+    return n == static_cast<ssize_t>(sizeof(bypass)) && bypass == 1;
 }
 
 void VectorModule::onLoad(zygisk::Api *api, JNIEnv *env) {
@@ -240,11 +279,41 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
     should_inject_ = false;
     is_manager_app_ = false;
 
+    // --- Fast Non-Target Filtering (avoids companion IPC for excluded processes) ---
+    lsplant::JUTFString nice_name_str(env_, args->nice_name);
+
+    // An app without a data directory cannot be a target.
+    if (!args->app_data_dir) {
+        LOGD("Skipping injection for '{}': no app_data_dir.", nice_name_str.get());
+        return;
+    }
+
+    // Child Zygotes are specialized zygotes for apps like WebView and are not targets.
+    if (args->is_child_zygote && *args->is_child_zygote) {
+        LOGD("Skipping injection for '{}': is a child zygote.", nice_name_str.get());
+        return;
+    }
+
+    // Skip isolated processes, which are heavily sandboxed.
+    const uid_t app_id = args->uid % PER_USER_RANGE;
+    if ((app_id >= FIRST_ISOLATED_UID && app_id <= LAST_ISOLATED_UID) ||
+        (app_id >= FIRST_APP_ZYGOTE_ISOLATED_UID && app_id <= LAST_APP_ZYGOTE_ISOLATED_UID) ||
+        app_id == SHARED_RELRO_UID) {
+        LOGV("Skipping injection for '{}': is an isolated process (UID: {}).", nice_name_str.get(),
+             app_id);
+        return;
+    }
+
+    // Query root Zygisk companion for Boot Guard bypass (zero SELinux denials, zero /dev traces).
+    if (IsBootGuardBypassed()) {
+        LOGI("Boot Guard bypass active; skipping app injection for '{}'.", nice_name_str.get());
+        return;
+    }
+
     // --- Manager App Special Handling ---
     // We identify our manager app by a special UID and
     // grant it internet permissions by adding it to the INET group.
     if (args->uid == kHostPackageUid) {
-        lsplant::JUTFString nice_name_str(env_, args->nice_name);
         if (nice_name_str.get() == std::string(kManagerPackageName)) {
             LOGI("Manager app detected. Granting internet permissions.");
             is_manager_app_ = true;
@@ -271,32 +340,6 @@ void VectorModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
     }
 
     IPCBridge::GetInstance().Initialize(env_);
-
-    // --- Injection Decision Logic ---
-    // Determine if the current process is a valid target for injection.
-    lsplant::JUTFString nice_name_str(env_, args->nice_name);
-
-    // An app without a data directory cannot be a target.
-    if (!args->app_data_dir) {
-        LOGD("Skipping injection for '{}': no app_data_dir.", nice_name_str.get());
-        return;
-    }
-
-    // Child Zygotes are specialized zygotes for apps like WebView and are not targets.
-    if (args->is_child_zygote && *args->is_child_zygote) {
-        LOGD("Skipping injection for '{}': is a child zygote.", nice_name_str.get());
-        return;
-    }
-
-    // Skip isolated processes, which are heavily sandboxed.
-    const uid_t app_id = args->uid % PER_USER_RANGE;
-    if ((app_id >= FIRST_ISOLATED_UID && app_id <= LAST_ISOLATED_UID) ||
-        (app_id >= FIRST_APP_ZYGOTE_ISOLATED_UID && app_id <= LAST_APP_ZYGOTE_ISOLATED_UID) ||
-        app_id == SHARED_RELRO_UID) {
-        LOGV("Skipping injection for '{}': is an isolated process (UID: {}).", nice_name_str.get(),
-             app_id);
-        return;
-    }
 
     // If we passed all checks, mark this process for injection.
     should_inject_ = true;
@@ -338,16 +381,46 @@ void VectorModule::postAppSpecialize(const zygisk::AppSpecializeArgs *args) {
 
     {
         PreloadedDex dex(dex_fd, dex_size);
+        if (!dex) {
+            LOGE("Failed to map framework DEX for '{}'.", nice_name_str.get());
+            close(dex_fd);
+            SetAllowUnload(true);
+            return;
+        }
         this->LoadDex(env_, std::move(dex));
     }
     close(dex_fd);  // The FD is duplicated by mmap, we can close it now.
 
+    if (!inject_class_loader_) {
+        LOGE("Framework ClassLoader is null for '{}'; aborting injection.", nice_name_str.get());
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        SetAllowUnload(true);
+        return;
+    }
+
+    // Validate entry class before installing any native/ART hooks so unloading stays safe.
+    if (!this->SetupEntryClass(env_)) {
+        LOGE("SetupEntryClass failed for '{}'; aborting injection.", nice_name_str.get());
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        SetAllowUnload(true);
+        return;
+    }
+
     // Initialize ART hooks via the native library.
-    this->InitArtHooker(env_, init_info_);
+    if (!this->InitArtHooker(env_, init_info_)) {
+        LOGE("InitArtHooker failed for '{}'; aborting injection.", nice_name_str.get());
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        SetAllowUnload(true);
+        return;
+    }
+
     // Initialize JNI hooks via the native library.
-    this->InitHooks(env_);
-    // Find the Java entrypoint.
-    this->SetupEntryClass(env_);
+    if (!this->InitHooks(env_)) {
+        LOGE("InitHooks failed for '{}'; skipping forkCommon.", nice_name_str.get());
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        SetAllowUnload(false);  // ART hooker already initialized; do not dlclose.
+        return;
+    }
 
     // Hand off control to the Java side of the framework.
     this->FindAndCall(
@@ -365,7 +438,14 @@ void VectorModule::postAppSpecialize(const zygisk::AppSpecializeArgs *args) {
 }
 
 void VectorModule::preServerSpecialize(zygisk::ServerSpecializeArgs *args) {
-    // The system server is always a target for injection.
+    should_inject_ = false;
+
+    if (IsBootGuardBypassed()) {
+        LOGW("Boot Guard bypass active; skipping system_server injection cleanly.");
+        return;
+    }
+
+    // The system server is a target for injection.
     should_inject_ = true;
     LOGI("System server process detected. Marking for injection.");
 
@@ -415,10 +495,14 @@ void VectorModule::postServerSpecialize(const zygisk::ServerSpecializeArgs *args
 
     auto manager_binder =
         ipc_bridge.RequestManagerBinderFromSystemServer(env_, system_binder.get());
+    if (!manager_binder) {
+        LOGE("Failed to get manager binder from system_server proxy. Aborting injection.");
+        SetAllowUnload(true);
+        return;
+    }
 
-    // Use either the direct manager binder if available,
-    // otherwise proxy through the system binder.
-    jobject effective_binder = manager_binder ? manager_binder.get() : system_binder.get();
+    // Use the direct manager binder.
+    jobject effective_binder = manager_binder.get();
 
     auto [dex_fd, dex_size] = ipc_bridge.FetchFrameworkDex(env_, effective_binder);
     if (dex_fd < 0) {
@@ -432,15 +516,51 @@ void VectorModule::postServerSpecialize(const zygisk::ServerSpecializeArgs *args
 
     {
         PreloadedDex dex(dex_fd, dex_size);
+        if (!dex) {
+            LOGE("Failed to map framework DEX for system_server.");
+            close(dex_fd);
+            SetAllowUnload(true);
+            return;
+        }
         this->LoadDex(env_, std::move(dex));
     }
     close(dex_fd);
 
-    ipc_bridge.HookBridge(env_);
+    if (!inject_class_loader_) {
+        LOGE("Framework ClassLoader is null for system_server; aborting injection.");
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        SetAllowUnload(true);
+        return;
+    }
 
-    this->InitArtHooker(env_, init_info_);
-    this->InitHooks(env_);
-    this->SetupEntryClass(env_);
+    // Validate entry class before installing any ART/JNI hooks so unloading remains safe on failure.
+    if (!this->SetupEntryClass(env_)) {
+        LOGE("SetupEntryClass failed for system_server; aborting injection.");
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        SetAllowUnload(true);
+        return;
+    }
+
+    if (!this->InitArtHooker(env_, init_info_)) {
+        LOGE("InitArtHooker failed for system_server; aborting injection.");
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        SetAllowUnload(true);
+        return;
+    }
+
+    if (!this->InitHooks(env_)) {
+        LOGE("InitHooks failed for system_server; skipping forkCommon.");
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        SetAllowUnload(false);  // ART hooker already initialized; do not dlclose.
+        return;
+    }
+
+    if (!ipc_bridge.HookBridge(env_)) {
+        LOGE("HookBridge failed for system_server; skipping forkCommon.");
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        SetAllowUnload(false);  // ART hooker already initialized; do not dlclose.
+        return;
+    }
 
     auto system_name = lsplant::ScopedLocalRef(env_, env_->NewStringUTF("system"));
     this->FindAndCall(env_, "forkCommon",
@@ -473,9 +593,20 @@ void VectorModule::SetAllowUnload(bool unload) {
     }
 }
 
+// Root-context Zygisk companion: checks Boot Guard bypass without SELinux denials or /dev leaks.
+// Note: Zygisk closes client_fd after this handler returns.
+static void CompanionHandler(int client_fd) {
+    uint8_t bypass = (access("/data/adb/lspd/.boot_guard/bypass", F_OK) == 0) ? 1 : 0;
+    ssize_t written;
+    do {
+        written = write(client_fd, &bypass, sizeof(bypass));
+    } while (written < 0 && errno == EINTR);
+}
+
 }  // namespace vector::native::module
 
 // =========================================================================================
-// Zygisk Module Registration
+// Zygisk Module & Companion Registration
 // =========================================================================================
 REGISTER_ZYGISK_MODULE(vector::native::module::VectorModule);
+REGISTER_ZYGISK_COMPANION(vector::native::module::CompanionHandler);

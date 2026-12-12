@@ -15,7 +15,6 @@ import android.os.IUserManager
 import android.util.Log
 import java.io.File
 import java.lang.reflect.Method
-import java.util.stream.Collectors
 import org.ahmoze.vector.daemon.utils.getRealUsers
 
 private const val TAG = "VectorSystem"
@@ -202,12 +201,48 @@ private fun IPackageManager.getInstalledPackagesReflect(
       .getOrNull() ?: emptyList()
 }
 
+/**
+ * Short-circuit check for whether a package declares at least one non-isolated component process.
+ * Queries one component flag at a time sequentially to prevent Binder buffer overflow (-28 /
+ * BR_FAILED_REPLY) when inspecting packages with large manifests or many splits.
+ */
+private fun IPackageManager.hasAnyProcess(pkg: PackageInfo, flags: Int, userId: Int): Boolean {
+  val appInfo = pkg.applicationInfo ?: return false
+  if (pkg.packageName != "android") {
+    val sourceDir = appInfo.sourceDir
+    if (sourceDir == null || !File(sourceDir).exists()) {
+      return false
+    }
+  }
+
+  if (getPackageInfoCompat(pkg.packageName, flags or PackageManager.GET_ACTIVITIES, userId)
+      ?.activities
+      ?.isNotEmpty() == true) {
+    return true
+  }
+  if (getPackageInfoCompat(pkg.packageName, flags or PackageManager.GET_SERVICES, userId)
+      ?.services
+      ?.any { (it.flags and ServiceInfo.FLAG_ISOLATED_PROCESS) == 0 } == true) {
+    return true
+  }
+  if (getPackageInfoCompat(pkg.packageName, flags or PackageManager.GET_RECEIVERS, userId)
+      ?.receivers
+      ?.isNotEmpty() == true) {
+    return true
+  }
+  if (getPackageInfoCompat(pkg.packageName, flags or PackageManager.GET_PROVIDERS, userId)
+      ?.providers
+      ?.isNotEmpty() == true) {
+    return true
+  }
+  return false
+}
+
 fun IPackageManager.getInstalledPackagesFromAllUsers(
     flags: Int,
     filterNoProcess: Boolean
 ): List<PackageInfo> {
   val result = mutableListOf<PackageInfo>()
-  // Assuming userManager is available in this scope as in original code
   val users = userManager?.getRealUsers() ?: emptyList()
 
   for (user in users) {
@@ -218,28 +253,15 @@ fun IPackageManager.getInstalledPackagesFromAllUsers(
     val infos = getInstalledPackagesReflect(flagParam, user.id)
     if (infos.isEmpty()) continue
 
-    val validUserApps =
-        infos
-            .parallelStream()
-            .filter {
-              it.applicationInfo != null && (it.applicationInfo!!.uid / PER_USER_RANGE) == user.id
-            }
-            .filter { isPackageAvailable(it.packageName, user.id, true) }
-            .collect(Collectors.toList())
-
-    result.addAll(validUserApps)
-  }
-
-  if (filterNoProcess) {
-    return result
-        .parallelStream()
-        .filter {
-          getPackageInfoWithComponents(
-                  it.packageName, MATCH_ALL_FLAGS, it.applicationInfo!!.uid / PER_USER_RANGE)
-              ?.fetchProcesses()
-              ?.isNotEmpty() == true
-        }
-        .collect(Collectors.toList())
+    // Sequential checks avoid saturating lspd's 1 MB Binder mmap buffer with concurrent
+    // ForkJoinPool transactions across all CPU cores.
+    for (info in infos) {
+      val appInfo = info.applicationInfo ?: continue
+      if ((appInfo.uid / PER_USER_RANGE) != user.id) continue
+      if (!isPackageAvailable(info.packageName, user.id, true)) continue
+      if (filterNoProcess && !hasAnyProcess(info, MATCH_ALL_FLAGS, user.id)) continue
+      result.add(info)
+    }
   }
 
   return result

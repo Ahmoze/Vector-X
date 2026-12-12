@@ -97,7 +97,7 @@ public:
      * handle its own custom transaction codes directly.
      * @param env JNI environment pointer.
      */
-    void HookBridge(JNIEnv *env);
+    bool HookBridge(JNIEnv *env);
 
 private:
     /**

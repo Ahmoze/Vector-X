@@ -1,7 +1,9 @@
 import urllib.request
+import urllib.error
 import json
 import re
 import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -11,13 +13,56 @@ gh_headers = {'User-Agent': USER_AGENT}
 if GITHUB_TOKEN:
     gh_headers['Authorization'] = f'Bearer {GITHUB_TOKEN}'
 
+SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
+
+
+def sanitize_utf8(obj):
+    """Recursively strip unpaired UTF-16 surrogates so UTF-8 json.dump never crashes."""
+    if isinstance(obj, str):
+        return SURROGATE_RE.sub('', obj) if any(0xD800 <= ord(c) <= 0xDFFF for c in obj) else obj
+    if isinstance(obj, list):
+        return [sanitize_utf8(v) for v in obj]
+    if isinstance(obj, dict):
+        return {sanitize_utf8(k): sanitize_utf8(v) for k, v in obj.items()}
+    return obj
+
+
+def fetch_json_with_retry(url, headers=None, timeout=20, retries=3, base_delay=1.5):
+    req_headers = headers or {'User-Agent': USER_AGENT}
+    last_err = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=req_headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode('utf-8', errors='replace')
+            return json.loads(raw)
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (404, 410):
+                raise
+            if attempt + 1 < retries:
+                retry_after = e.headers.get('Retry-After') if e.headers else None
+                try:
+                    sleep_s = float(retry_after) if retry_after else base_delay * (2 ** attempt)
+                except ValueError:
+                    sleep_s = base_delay * (2 ** attempt)
+                time.sleep(min(sleep_s, 15.0))
+        except Exception as e:
+            last_err = e
+            if attempt + 1 < retries:
+                time.sleep(base_delay * (2 ** attempt))
+    raise last_err
+
+
 print("Loading existing modules.json cache...")
 cache_modules = {}
 for source_label, loader in (
-    ("remote gh-pages", lambda: json.loads(urllib.request.urlopen(
-        urllib.request.Request('https://raw.githubusercontent.com/Ahmoze/Vector-X/gh-pages/modules.json', headers={'User-Agent': USER_AGENT}),
-        timeout=20
-    ).read().decode('utf-8'))),
+    ("remote gh-pages", lambda: fetch_json_with_retry(
+        'https://raw.githubusercontent.com/Ahmoze/Vector-X/gh-pages/modules.json',
+        headers={'User-Agent': USER_AGENT},
+        timeout=20,
+        retries=3,
+    )),
     ("local scripts/modules.json", lambda: json.load(open('scripts/modules.json', 'r', encoding='utf-8')) if os.path.exists('scripts/modules.json') else {}),
 ):
     try:
@@ -34,19 +79,21 @@ print("Fetching paginated module list from modules.lsposed.org...")
 page = 1
 total_pages = 1
 raw_items = []
+failed_pages = 0
 
 while page <= total_pages:
     print(f"Fetching page {page}/{total_pages}...")
     url = f'https://modules.lsposed.org/module-list/{page}.json'
-    req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
     try:
-        data = json.loads(urllib.request.urlopen(req, timeout=20).read().decode('utf-8'))
+        data = fetch_json_with_retry(url, headers={'User-Agent': USER_AGENT}, timeout=20, retries=4, base_delay=2.0)
         if page == 1:
             total_pages = data.get('pageCount', 1)
         raw_items.extend(data.get('modules', []))
     except Exception as e:
         print(f"Failed to fetch page {page}: {e}")
-        break
+        failed_pages += 1
+        if page == 1 or failed_pages >= 3:
+            break
     page += 1
 
 
@@ -115,9 +162,7 @@ def fetch_github_releases(repo_url):
     if repo.endswith('.git'):
         repo = repo[:-4]
     api_url = f'https://api.github.com/repos/{owner}/{repo}/releases?per_page=10'
-    api_req = urllib.request.Request(api_url, headers=gh_headers)
-    resp = urllib.request.urlopen(api_req, timeout=20)
-    releases_data = json.loads(resp.read().decode('utf-8'))
+    releases_data = fetch_json_with_retry(api_url, headers=gh_headers, timeout=20, retries=3, base_delay=2.0)
     rels = []
     for r in releases_data:
         if r.get('draft'):
@@ -210,8 +255,7 @@ def process_module(item):
     # Primary fetch: modules.lsposed.org/module/{pkg_name}.json
     try:
         detail_url = f'https://modules.lsposed.org/module/{pkg_name}.json'
-        detail_req = urllib.request.Request(detail_url, headers={'User-Agent': USER_AGENT})
-        detail = json.loads(urllib.request.urlopen(detail_req, timeout=20).read().decode('utf-8'))
+        detail = fetch_json_with_retry(detail_url, headers={'User-Agent': USER_AGENT}, timeout=20, retries=3, base_delay=1.5)
         if isinstance(detail, dict):
             for k in (
                 'url', 'homepageUrl', 'sourceUrl', 'latestRelease', 'latestReleaseTime',
@@ -257,7 +301,7 @@ modules = [None] * len(raw_items)
 new_fetches = 0
 
 print(f"Processing {len(raw_items)} modules with parallel workers...")
-with ThreadPoolExecutor(max_workers=16) as executor:
+with ThreadPoolExecutor(max_workers=10) as executor:
     future_to_idx = {executor.submit(process_module, item): idx for idx, item in enumerate(raw_items)}
     for future in as_completed(future_to_idx):
         idx = future_to_idx[future]
@@ -271,6 +315,12 @@ with ThreadPoolExecutor(max_workers=16) as executor:
 
 modules = [m for m in modules if m is not None]
 
+# Sanity guard: never overwrite gh-pages with an empty or drastically truncated module list.
+min_expected = max(500, int(len(cache_modules) * 0.7)) if len(cache_modules) >= 500 else 500
+if len(modules) < min_expected:
+    print(f"ERROR: Fetched only {len(modules)} modules (minimum expected: {min_expected}). Aborting without overwriting scripts/modules.json.")
+    sys.exit(1)
+
 LEGACY_PACKAGE_SUCCESSORS = {
     "com.coderstory.toolkit": "org.lsposed.corepatch",
     "com.seepd.toki": "io.github.meiyongai.toki",
@@ -279,23 +329,6 @@ LEGACY_PACKAGE_SUCCESSORS = {
 }
 
 modules_by_name = {m["name"]: m for m in modules if m.get("name")}
-
-corepatch_mod = modules_by_name.get("org.lsposed.corepatch")
-if corepatch_mod and corepatch_mod.get("releases"):
-    first_rel = corepatch_mod["releases"][0]
-    assets = first_rel.get("releaseAssets") or []
-    a17_asset_name = "CorePatch-N-1.0-A17.apk"
-    a17_url = "https://raw.githubusercontent.com/Ahmoze/Vector-X/gh-pages/CorePatch-N-1.0-A17.apk"
-    if not any(a.get("name") == a17_asset_name for a in assets):
-        assets.insert(0, {
-            "name": a17_asset_name,
-            "downloadUrl": a17_url,
-            "originalDownloadUrl": a17_url,
-            "size": 69780,
-            "downloadCount": 0,
-            "contentType": "application/vnd.android.package-archive",
-        })
-        first_rel["releaseAssets"] = assets
 
 for legacy_pkg, successor_pkg in LEGACY_PACKAGE_SUCCESSORS.items():
     legacy_mod = modules_by_name.get(legacy_pkg)
@@ -316,8 +349,12 @@ for legacy_pkg, successor_pkg in LEGACY_PACKAGE_SUCCESSORS.items():
         if successor_mod.get("latestReleaseTime"):
             legacy_mod["latestReleaseTime"] = successor_mod["latestReleaseTime"]
 
-with open('scripts/modules.json', 'w', encoding='utf-8') as f:
+modules = sanitize_utf8(modules)
+
+tmp_modules_path = 'scripts/modules.json.tmp'
+with open(tmp_modules_path, 'w', encoding='utf-8') as f:
     json.dump({"modules": modules}, f, indent=2, ensure_ascii=False)
+os.replace(tmp_modules_path, 'scripts/modules.json')
 with_latest = sum(1 for m in modules if m.get('latestRelease'))
 with_releases = sum(1 for m in modules if m.get('releases'))
 print(f"Saved {len(modules)} modules to modules.json ({with_releases} with releases, {with_latest} with latestRelease). Performed {new_fetches} detail fetches.")

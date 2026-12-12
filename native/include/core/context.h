@@ -176,16 +176,16 @@ protected:
     // --- Virtual methods for platform-specific implementations ---
 
     /// Initializes the ART hooking framework (LSPlant).
-    virtual void InitArtHooker(JNIEnv *env, const lsplant::InitInfo &initInfo);
+    virtual bool InitArtHooker(JNIEnv *env, const lsplant::InitInfo &initInfo);
 
     /// Registers all necessary JNI bridges and native hooks.
-    virtual void InitHooks(JNIEnv *env);
+    virtual bool InitHooks(JNIEnv *env);
 
     /// Loads a DEX file into the target application.
     virtual void LoadDex(JNIEnv *env, PreloadedDex &&dex) = 0;
 
     /// Sets up the main entry class for native-to-Java calls.
-    virtual void SetupEntryClass(JNIEnv *env) = 0;
+    virtual bool SetupEntryClass(JNIEnv *env) = 0;
 
 protected:
     /// The singleton instance of the Context.

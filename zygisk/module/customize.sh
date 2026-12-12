@@ -92,7 +92,7 @@ esac
 ui_print "  [*] Device Platform Detected: $ARCH ($ABI32 / $ABI64)"
 
 ui_print "  [+] Extracting Core Zygisk Files..."
-for file in module.prop action.sh service.sh uninstall.sh sepolicy.rule framework/lspd.dex cli daemon.apk daemon manager.apk; do
+for file in module.prop action.sh post-fs-data.sh service.sh uninstall.sh sepolicy.rule framework/lspd.dex cli daemon.apk daemon manager.apk; do
     extract "$ZIPFILE" "$file" "$MODPATH"
 done
 
@@ -143,8 +143,19 @@ set_perm_recursive "$MODPATH" 0 0 0755 0644
 
 set_perm "$MODPATH/daemon" 0 0 0744
 set_perm "$MODPATH/cli" 0 0 0744
+set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
+
+# Clear any prior Boot Guard bootloop/OTA bypass flag so flashing a fixed Vector-X update re-enables injection.
+GUARD_DIR="/data/adb/lspd/.boot_guard"
+if [ -d "$GUARD_DIR" ]; then
+    ui_print "  [*] Clearing prior Boot Guard bypass state for fresh install/update..."
+    rm -f "$GUARD_DIR/bypass" "$GUARD_DIR/bypass_reason" 2>/dev/null
+    printf '%s\n' "0" > "$GUARD_DIR/boot_attempts" 2>/dev/null
+    chmod 600 "$GUARD_DIR/boot_attempts" 2>/dev/null
+fi
+rm -f /data/adb/lspd/rescue_mode_active /data/adb/lspd/bootloop_counter 2>/dev/null
 
 if [ "$(grep_prop ro.maple.enable)" = "1" ]; then
     ui_print "  [+] Applying System Property Tweaks (ro.maple.enable=0)"
